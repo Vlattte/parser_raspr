@@ -662,47 +662,27 @@ class VegaRaspParser:
             start_week = self.db.get_week(self.magic_first_stud_date, self.semcode)
             last_week = start_week + WEEKS
 
-        all_weeks = list(range(start_week, last_week))
-
-        # ищем кр.(кроме таких-то недель)
-        except_weeks = re.match(utils.Patterns.EXCEPT_WEEKS, lesson)
-        if except_weeks is not None:
-            except_weeks = except_weeks.group(1).split(",")
-            except_weeks = map(int, except_weeks)
-            all_weeks = [
-                w for w in range(start_week, last_week) if w not in except_weeks
-            ]
-
-        weeks_text = ", ".join(map(str, all_weeks))
         week_parts = WeeksParts()
-        week_parts.weeks_list = all_weeks
-        week_parts.weeks_text = weeks_text
         week_parts.parity = utils.get_week_parity(lesson)
+        weeks = range(start_week, last_week)
+        if week_parts.parity:
+            weeks = [w for w in weeks if w % 2 == week_parts.parity % 2]
 
-        # генирируем массив всех недель
-        if week_parts.parity != 0:
-            parity_list = ListData.PARITY.value
-            if start_week > week_parts.parity:
-                is_even = start_week % 2
-                if week_parts.parity % 2 != is_even:
-                    start_week += 1
-            else:
-                start_week = week_parts.parity
+        exclusion = re.search(utils.Patterns.EXCEPT_WEEKS, lesson)
+        if exclusion:
+            excluded_weeks = {int(w) for w in exclusion.group(1).split(",")}
+            weeks = [w for w in weeks if w not in excluded_weeks]
 
-            week_parts.weeks_list = list(range(start_week, last_week, 2))
-            week_parts.weeks_text = parity_list[week_parts.parity - 1]
-
-            # если была пометка кр. (кроме таких-то недель)
-            if except_weeks is not None:
-                week_parts.weeks_list = [
-                    w for w in week_parts.weeks_list if w not in except_weeks
-                ]
-                weeks_text = ", ".join(map(str, week_parts.weeks_list))
+        week_parts.weeks_list = list(weeks)
+        week_parts.weeks_text = ", ".join(map(str, week_parts.weeks_list))
+        if week_parts.parity and not exclusion:
+            week_parts.weeks_text = ListData.PARITY.value[week_parts.parity - 1]
+        if week_parts.parity or exclusion:
             return week_parts
 
         # проверяем наличие недельного распределения
         substring = re.search(utils.Patterns.ONLY_STUD_WEEKS, lesson)
-        if substring is not None and except_weeks is None:
+        if substring is not None:
             substring = substring.group().removesuffix("н")
             week_parts.weeks_text = substring
             weeks = substring.split(",")

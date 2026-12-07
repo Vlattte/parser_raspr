@@ -15,9 +15,9 @@ class Patterns(str, Enum):
                     """  # использовать с re.VERBOSE
     SINGLE_HOUR_TIME = r"\d[:\-.]\d\d"  # время до 10 часов (одна цифра в часах)
 
-    EXCEPT_WEEKS = r"кр.(\d(,\d))*н "
+    EXCEPT_WEEKS = r"\bкр\.\s*(\d+(?:\s*,\s*\d+)*)\s*н\b\s*"
     ONLY_STUD_WEEKS = (
-        r"\d+([,-](\s)?\d+)*н"  # если выбраны оперделенные недели для этой пары
+        r"\d+([,-](\s)?\d+)*н"  # если выбраны определенные недели для этой пары
     )
 
     ANOTHER_SUBGROUPS = r"(\d*пг)"
