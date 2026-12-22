@@ -40,7 +40,7 @@ from src.structs import ListData
 from src.structs import LessonParts
 from src.structs import WeeksParts
 
-from src.structs import ReqStatus
+from src.structs import ReqStatus, RaspType
 
 WEEKS = 17
 AUTUMN_SUBSTR = "осен"
@@ -49,28 +49,33 @@ WINTER_SUBSTR = "зимн"
 SUMMER_SUBSTR = "летн"
 
 
-def get_version_from_file(file_path: str) -> str | None:
-    """Версия расписания из главного заголовка файла.
-    None, если файла нет или версия не найдена"""
+def read_schedule_header(file_path: str) -> tuple[RaspType | None, str | None]:
+    """Определить тип старой заявки и версию по заголовку исходного Excel."""
     if not file_path or not path.isfile(file_path):
-        return None
+        return None, None
 
     try:
-        ws = load_workbook(filename=file_path).active
+        book = load_workbook(filename=file_path, read_only=True)
+        try:
+            rows = list(book.active.iter_rows(max_row=4, max_col=2, values_only=True))
+        finally:
+            book.close()
+        title = str(rows[0][0]).lower()
+        headers = " ".join(str(cell) for row in rows for cell in row).lower()
+        session = "сесси" in headers or "экзам" in headers
+        second = [str(row[1]).lower() for row in rows if "версия" in str(row[1]).lower()]
+        if "семестр" in title and not session and not second:
+            kind = RaspType.SEMESTR
+        elif session and "семестр" not in headers and len(second) == 1:
+            kind, title = RaspType.EXAM, second[0]
+        else:
+            return None, None
+        version = str_utils.get_version(title)
+        if version.isdigit() or (kind == RaspType.EXAM and re.fullmatch(r"\d+\.\d+", version)):
+            return kind, version
     except Exception as error:
-        print(f"Не удалось прочитать файл {file_path}: {error}")
-        return None
-
-    # версия в 1-й колонке (расписание семестра) или во 2-й (сессия)
-    for col in (1, 2):
-        for row in range(1, ws.max_row + 1):
-            title = ws.cell(row, col).value
-            if isinstance(title, str) and "версия" in title:
-                try:
-                    return str_utils.get_version(title)
-                except (ValueError, IndexError):
-                    return None
-    return None
+        print(f"Не удалось определить тип расписания {file_path}: {error}")
+    return None, None
 
 
 class VegaRaspParser:
@@ -83,9 +88,6 @@ class VegaRaspParser:
 
         # инициализация класса работы с БД
         self.db = Database()
-
-        # код семестра расписания
-        self.semcode = time_utils.get_current_semcode()
 
         # очищаем ли базу
         pre_clear = False
@@ -140,8 +142,14 @@ class VegaRaspParser:
         self.version_col = 1
         self.version = 0
 
-        # Год начала и конца обучения
-        self.start_year, self.end_year = time_utils.get_stud_years()
+        if self.is_default:
+            self.semcode = time_utils.get_current_semcode()
+            self.start_year, self.end_year = time_utils.get_stud_years()
+        else:
+            # Период сессии задаётся до чтения общих границ календаря из БД.
+            self.start_year, self.end_year, self.semcode = time_utils.exam_period(
+                datetime.fromisoformat(self.end_date), datetime.fromisoformat(self.start_date)
+            )
 
     def init_from_cmd_params(self, cmd_params: CmdParams):
         """Иницализация с помощью CmdParams"""
@@ -297,7 +305,7 @@ class VegaRaspParser:
         # ------------------Определяем границы расписания------------------
         min_col = ws.min_column
         max_col = ws.max_column
-        max_row = table_utils.get_max_row(ws)
+        max_row = table_utils.get_max_row(ws, header_row=self.group_row)
         # -----------------------------------------------------------------
         # вытаскиваем все нужное из заголовка
         self.get_version(max_row, ws)
@@ -503,68 +511,71 @@ class VegaRaspParser:
         # заполняем БД данными по группе
         group_id = self.db.set_group(group_name)
 
-        prev_date_cell = None
+        # Дата в B общая для нескольких трёхстрочных блоков. Между днями
+        # встречаются пустые строки и объединённые заголовки праздников.
+        cur_date = None
         row = self.group_row + 2
-
-        # progress_bar = PixelBar(group_name, max=max_row - row, suffix="%(percent)d%%")
-        # progress_bar.check_tty = False
-        # progress_bar.start()
-
-        # проходимся по текущему столбцу по всем строкам
-        prev_weekday = "ПН"
         while row < max_row:
             date_cell = ws.cell(row, self.para_col).value
-            # если следующий день
-            prev_date_cell, date_cell = utils.swap_with_prev_value(
-                prev_date_cell, date_cell
-            )
-            exam_date, weekday = date_cell.split("\n")
-            if prev_weekday != weekday:
-                prev_weekday = weekday
+            if date_cell is not None:
+                day = str(date_cell).strip().split("\n")[0].strip()
+                if not re.fullmatch(r"\d{1,2}\.\d{1,2}", day):
+                    cur_date = None
+                else:
+                    month = int(day.split(".")[1])
+                    year = self.start_year if month >= 9 else self.end_year
+                    cur_date = datetime.strptime(f"{day}.{year}", "%d.%m.%Y").date()
 
+            if cur_date is None:
+                row += 1
+                continue
+            if cur_date > self.end_write_date:
+                break
+
+            time_start = ws.cell(row, col).value
+            if time_start is None and table_utils.is_hsplitter(ws, row):
+                row += 1
+                continue
+            if cur_date < self.start_write_date:
+                row += 3
+                continue
             exam_type = ws.cell(row, col + 1).value
             lesson_name = ws.cell(row + 1, col).value
             teacher = ws.cell(row + 2, col).value
             room = ws.cell(row + 2, col + 1).value
+            if isinstance(room, str):
+                room = room.strip() or None
 
-            # время начала экзамена
-            time_start = ws.cell(row, col).value
-            time_end = time_start
+            # Пометка может занимать несколько слотов одной группы.
+            # При указанном времени название дисциплины не используется как признак.
+            if str_utils.is_schedule_note(time_start) or (
+                time_start is None and not exam_type and str_utils.is_schedule_note(lesson_name)
+            ):
+                note_row = row if time_start is not None else row + 1
+                end_row = next(
+                    (area.max_row for area in ws.merged_cells.ranges
+                     if area.min_row == note_row and area.min_col == col),
+                    note_row,
+                )
+                row = max(row + 3, end_row + 1)
+                continue
+
+            if isinstance(time_start, str):
+                try:
+                    time_start = datetime.strptime(time_start.strip().replace("-", ":"), "%H:%M").time()
+                except ValueError as error:
+                    raise ValueError(f"Некорректное время в {ws.cell(row, col).coordinate}") from error
 
             if time_start is None:
-                # если только эта строка пустая, то это разделитель
-                is_splitter_row = table_utils.is_hsplitter(ws, row)
-                if is_splitter_row:
-                    # progress_bar.next()
-                    row += 1
-                    continue
-
-                # если все ячейки данных по экзамену пустые
                 if lesson_name is None and teacher is None:
-                    # progress_bar.next(3)
                     row += 3
                     continue
-
-                # если предмет не пустой, то ставим на 4 пары
-                if teacher is None:
-                    time_start = time(hour=9, minute=0)
-                    time_end = time(hour=15, minute=50)
-
-            # ставим длительность экзамена 1.5 часа (2 академ часа)
+                time_start = time(hour=9)
+                time_end = time(hour=15, minute=50)
             else:
                 time_end = time_utils.time_in_90_minutes(time_start)
 
             cur_order = time_utils.get_order_by_time(time_start)
-
-            ####################
-            # Заполение таблиц #
-            ####################
-            month = int(exam_date[-2:])
-            if month > 8:
-                exam_date += "." + str(self.start_year)
-            else:
-                exam_date += "." + str(self.end_year)
-
             worktype = str_utils.get_worktype(exam_type)
             cur_color = table_utils.get_cell_color(ws, row, col)
             department_id = self.get_dep_id(
@@ -580,15 +591,6 @@ class VegaRaspParser:
                     department_id=department_id,
                     varmask="null",
                 )
-
-            cur_date = datetime.strptime(exam_date, "%d.%m.%Y").date()
-
-            # если вне рабочего промежутка, не пишем больше
-            if cur_date > self.end_write_date:
-                break
-            # если не дошли до нужной даты
-            if cur_date < self.start_write_date:
-                continue
 
             params = {"day": cur_date, "semcode": self.semcode}
             day_id = self.get_day_id(params)

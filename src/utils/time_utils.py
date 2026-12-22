@@ -4,11 +4,28 @@ import re
 
 from copy import deepcopy
 
-from datetime import time
+from datetime import date, time
+from typing import NamedTuple
 from datetime import datetime
 
 from src.utils.utils import Patterns
 from src.structs import TimeFromLessonCell
+
+
+class ExamPeriod(NamedTuple):
+    start_year: int
+    end_year: int
+    semcode: int
+
+
+def exam_period(end_date: date, start_date: date | None = None) -> ExamPeriod:
+    """Сезон задаёт начало сессии. Для старых запросов доступна только дата окончания."""
+    anchor = start_date or end_date
+    start = anchor.year if anchor.month >= 9 else anchor.year - 1
+    # В календаре Веги зимняя сессия может продолжаться до 7 февраля.
+    season = int((2, 7) < (anchor.month, anchor.day) < (9, 1))
+    code = int(f"{start % 100:02d}{(start + 1) % 100:02d}{season:02d}")
+    return ExamPeriod(start, start + 1, code)
 
 
 def get_stud_years():

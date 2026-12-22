@@ -8,9 +8,12 @@ from gzip import compress
 
 from json import dumps
 
-from os import getenv
-from os import mkdir
-from os import path
+from io import BytesIO
+from os import getenv, path
+from pathlib import Path, PureWindowsPath
+from tempfile import mkdtemp
+
+from openpyxl import load_workbook
 
 from secrets import compare_digest
 
@@ -35,14 +38,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from src import export
 
 from src.parser import VegaRaspParser
-from src.parser import get_version_from_file
+from src.parser import read_schedule_header
 from src.db_class import Database
 
 from src.structs import CmdParams
 from src.structs import RaspType
 from src.structs import ReqStatus
 
-from src.utils.time_utils import get_current_semcode
+from src.utils.time_utils import exam_period, get_current_semcode
 from src.utils.time_utils import semcode_for_date
 
 load_dotenv()
@@ -119,8 +122,10 @@ def parse_cmd_argument() -> CmdParams | None:
 
     cmd_params = CmdParams()
     cmd_params.pre_clear = args.pre_clear
-    cmd_params.sem_filename = args.sem_rasp
-    cmd_params.session_filename = args.exam_rasp
+    if args.sem_rasp and args.exam_rasp:
+        parser.error("Укажите только один файл расписания")
+    cmd_params.filename = args.sem_rasp or args.exam_rasp
+    cmd_params.is_sem = bool(args.sem_rasp)
     cmd_params.start_date = args.start_date
     cmd_params.end_date = args.end_date
     cmd_params.magic_start_date = args.magic_start
@@ -159,8 +164,10 @@ async def parse_sem(
     """Парсинг расписания семестра"""
     file_path = await download_file(file)
     if not file_path:
-        print("Ошибка загрузки файла расписания")
-        return JSONResponse(content={"ERROR": "No upload file sent"}, status_code=400)
+        return JSONResponse(
+            content={"ERROR": "Файл пуст или повреждён. Выберите книгу Excel в формате .xlsx."},
+            status_code=400,
+        )
 
     status = await parse_file(
         file_path=file_path,
@@ -200,8 +207,10 @@ async def parse_exam(
     """Парсинг расписания сессии"""
     file_path = await download_file(file)
     if not file_path:
-        print("Ошибка загрузки файла расписания")
-        return JSONResponse(content={"ERROR": "No upload file sent"}, status_code=400)
+        return JSONResponse(
+            content={"ERROR": "Файл пуст или повреждён. Выберите книгу Excel в формате .xlsx."},
+            status_code=400,
+        )
 
     status = await parse_file(
         file_path=file_path,
@@ -223,12 +232,17 @@ async def parse_file(
     background_tasks: BackgroundTasks | None,
 ) -> JSONResponse:
     """Парсит файл по переданным параметрам в фоне"""
-    # парсинг разрешен только после добавления дат семестра (POST /days)
-    semcode = get_current_semcode()
-    db = Database()
-    db.set_conn()
     start_date = parse_date_to_needed_fmt(start_date)
     end_date = parse_date_to_needed_fmt(end_date)
+    if not start_date or not end_date or start_date > end_date:
+        return JSONResponse(content={"ERROR": "Некорректный период"}, status_code=400)
+
+    semcode = (
+        exam_period(datetime.fromisoformat(end_date), datetime.fromisoformat(start_date)).semcode
+        if rasp_type == RaspType.EXAM else get_current_semcode()
+    )
+    db = Database()
+    db.set_conn()
     days_filled = db.is_days_period_filled(semcode, start_date, end_date)
     db.close_conn()
 
@@ -237,7 +251,7 @@ async def parse_file(
             content={
                 "ERROR": (
                     f"Даты семестра [{start_date} - {end_date}] еще не добавлены. "
-                    + "Сначала отправьте запрос на эндпоинт POST /days"
+                    + f"Сначала отправьте POST /days?rasp_type={rasp_type.value}"
                 )
             },
             status_code=400,
@@ -253,7 +267,7 @@ async def parse_file(
 
     # создаем новую заявку на парсинг расписания
     req_id, req_time = save_new_request(
-        file_path, start_date, end_date, magic_start_date
+        file_path, start_date, end_date, magic_start_date, rasp_type=rasp_type
     )
 
     parser = VegaRaspParser(cmd_params, req_id, req_time)
@@ -266,35 +280,54 @@ async def parse_file(
 
 
 def save_new_request(
-    filename: str, start_date: str, end_date: str, magic_start: str = None
+    filename: str, start_date: str, end_date: str, magic_start: str | None,
+    *, rasp_type: RaspType,
 ) -> tuple[int, float]:
     """Записать в БД новую заявку"""
     db = Database()
     db.set_conn()
 
-    req_id, req_time = db.save_new_request(filename, start_date, end_date, magic_start)
-    db.update_req(req_id, ReqStatus.CREATED, 0)
+    try:
+        req_id, req_time = db.save_new_request(
+            filename, start_date, end_date, magic_start, rasp_type=rasp_type
+        )
+        db.update_req(req_id, ReqStatus.CREATED, 0)
+        return req_id, req_time
+    finally:
+        db.close_conn()
 
-    db.close_conn()
-    return req_id, req_time
+
+UPLOAD_DIR = Path("rasp_files")
 
 
 async def download_file(file: UploadFile) -> str | None:
-    """Скачиваем файл в папку rasp_files (если еще такого нет)"""
-    if file is None:
+    """Проверить книгу до создания заявки и сохранить её отдельно от прошлых загрузок."""
+    if file is None or not file.filename:
+        return None
+    name = PureWindowsPath(file.filename).name
+    if Path(name).suffix.lower() != ".xlsx" or ":" in name:
         return None
 
-    folder_path = "rasp_files"
-    if not path.isdir(folder_path):
-        mkdir(folder_path)
+    await file.seek(0)
+    data = await file.read()
+    if not data:
+        return None
+    try:
+        book = load_workbook(BytesIO(data), read_only=True)
+        try:
+            if book.active is None:
+                return None
+        finally:
+            book.close()
+    except Exception as error:
+        print(f"Не удалось открыть загруженную книгу: {error}")
+        return None
 
-    file_data = file.file.read()
-    file_path = path.join(folder_path, file.filename)
-    if not path.exists(file_path):
-        with open(file_path, "wb") as new_file:
-            new_file.write(file_data)
-
-    return file_path
+    # Путь привязан к заявке. Совпадение имени не должно менять старые файлы.
+    UPLOAD_DIR.mkdir(exist_ok=True)
+    target = Path(mkdtemp(dir=UPLOAD_DIR, prefix="upload_")) / name
+    target.write_bytes(data)
+    return str(target)
 
 
 def is_export_token_valid(request: Request) -> bool:
@@ -485,7 +518,7 @@ def parse_date_to_needed_fmt(date_str: str) -> str | None:
     summary="Добавить даты семестра",
     description=(
         "Заполняет таблицу sc_rasp18_days днями периода [start_date, end_date] "
-        + "для текущего семестра. Без этих дат парсинг файлов недоступен "
+        + "для текущего семестра или сессии (rasp_type=exam). Без дат парсинг недоступен "
         + "(эндпоинты /sem и /exam вернут 400)\n"
         + "## Обязательные параметры:\n"
         + " - **start_date** - дата начала семестра\n"
@@ -495,11 +528,15 @@ def parse_date_to_needed_fmt(date_str: str) -> str | None:
         + "\nЕсли период уже заполнен, данные не дублируются"
     ),
 )
-async def set_semester_days(start_date: str, end_date: str) -> JSONResponse:
+async def set_semester_days(
+    start_date: str, end_date: str, rasp_type: RaspType = RaspType.SEMESTR
+) -> JSONResponse:
     """Добавить даты семестра в sc_rasp18_days"""
     start_dt = parse_date_str(start_date)
     end_dt = parse_date_str(end_date)
 
+    if start_dt is None or end_dt is None:
+        return JSONResponse(content={"ERROR": "Некорректная дата"}, status_code=400)
     if start_dt > end_dt:
         return JSONResponse(
             content={"ERROR": "Дата начала позже даты окончания"},
@@ -507,7 +544,7 @@ async def set_semester_days(start_date: str, end_date: str) -> JSONResponse:
         )
     start_date = parse_date_to_needed_fmt(start_date)
     end_date = parse_date_to_needed_fmt(end_date)
-    semcode = get_current_semcode()
+    semcode = exam_period(end_dt, start_dt).semcode if rasp_type == RaspType.EXAM else get_current_semcode()
 
     db = Database()
     db.set_conn()
@@ -538,14 +575,26 @@ async def set_semester_days(start_date: str, end_date: str) -> JSONResponse:
     "/days",
     summary="Получить даты семестра",
     description=(
-        "Возвращает сохраненные даты текущего семестра "
+        "Возвращает границы календаря текущего семестра или сессии (rasp_type=exam и end_date) "
         + "(из таблицы sc_rasp18_days). "
         + "Если даты еще не добавлены, вернет 404"
     ),
 )
-async def get_semester_days() -> JSONResponse:
-    """Получить даты начала и конца текущего семестра"""
-    semcode = get_current_semcode()
+async def get_semester_days(
+    rasp_type: RaspType = RaspType.SEMESTR, end_date: str | None = None,
+    start_date: str | None = None,
+) -> JSONResponse:
+    """Для сессии передайте обе даты. Поддерживаются и старые запросы только с end_date."""
+    if rasp_type == RaspType.EXAM:
+        end_dt = parse_date_str(end_date) if end_date else None
+        if end_dt is None:
+            return JSONResponse(content={"ERROR": "Укажите дату окончания сессии (end_date)"}, status_code=400)
+        start_dt = parse_date_str(start_date) if start_date else None
+        if start_date and (start_dt is None or start_dt > end_dt):
+            return JSONResponse(content={"ERROR": "Некорректный период"}, status_code=400)
+        semcode = exam_period(end_dt, start_dt).semcode
+    else:
+        semcode = get_current_semcode()
 
     db = Database()
     db.set_conn()
@@ -579,28 +628,33 @@ async def reparse_by_req_id(
     db = Database()
     db.set_conn()
 
-    req_data = db.get_req_data(req_id)
+    try:
+        req_data = db.get_req_data(req_id)
+    finally:
+        db.close_conn()
     if isinstance(req_data, dict):
         return JSONResponse(content=req_data, status_code=400)
 
-    file_path, start_date, end_date, magic_start = req_data
+    file_path, start_date, end_date, magic_start, stored_type = req_data
+    if not file_path or not path.isfile(file_path):
+        return JSONResponse(content={"ERROR": "Файл заявки не найден"}, status_code=400)
 
-    if not path.isfile(file_path):
+    if stored_type is None:
+        stored_type, _ = read_schedule_header(file_path)
+    if stored_type not in (RaspType.SEMESTR, RaspType.EXAM):
         return JSONResponse(
-            content={"ERROR": f'Chosen file doesn\'t exists by path "{file_path}"'},
+            content={"ERROR": "Не удалось определить тип расписания. Загрузите файл заново."},
             status_code=400,
         )
 
-    db.close_conn()
-    status = await parse_file(
+    return await parse_file(
         file_path=file_path,
-        rasp_type=RaspType.EXAM,
+        rasp_type=RaspType(stored_type),
         start_date=str(start_date),
         end_date=str(end_date),
-        magic_start_date=str(magic_start),
+        magic_start_date=str(magic_start) if magic_start else None,
         background_tasks=background_tasks,
     )
-    return status
 
 
 @app.get("/")
@@ -610,7 +664,8 @@ async def get_req_statuses() -> JSONResponse:
         req_id: {\n
             status: ReqStatus,\n
             parsing_percent: int,\n
-            file_name: str,\n
+            file_name: str,
+            rasp_type: str | None,\n
             report_dttm: date,\n
             is_latest: bool\n
         }, \n
@@ -641,16 +696,13 @@ async def delete_request_data(req_id: int):
         if isinstance(req_data, dict):
             return JSONResponse(content=req_data, status_code=400)
 
-        file_path, start_date, _, _ = req_data
-
-        # данные заявки в sc_rasp7 идентифицируются по (semcode, version):
-        # semcode - по дате начала заявки, version - из заголовка файла
-        semcode = semcode_for_date(start_date)
-        version = get_version_from_file(file_path)
-
-        del_result = db.clear_req_data(req_id, semcode, version)
-
-        db.close_conn()
+        file_path, start_date, _, _, stored_type = req_data
+        template = None
+        if stored_type in (None, RaspType.SEMESTR):
+            detected_type, version = read_schedule_header(file_path)
+            if detected_type == RaspType.SEMESTR and version:
+                template = (semcode_for_date(start_date), version)
+        del_result = db.clear_req_data(req_id, semester_template=template)
 
         if isinstance(del_result, dict) and (
             "Warning" in del_result or "WARNING" in del_result
@@ -692,7 +744,8 @@ def parse_env():
 
     # файл для парсинга
     filename = getenv("DEFAULT_FILENAME")
-    if filename is None:
+    cmd_params.is_sem = bool(filename)
+    if not filename:
         filename = getenv("SESSION_FILENAME")
 
     cmd_params.filename = filename
@@ -733,6 +786,7 @@ def run_local_parser(is_cmd: bool):
         cmd_params.start_date,
         cmd_params.end_date,
         cmd_params.magic_start_date,
+        rasp_type=RaspType.SEMESTR if cmd_params.is_sem else RaspType.EXAM,
     )
 
     parser = VegaRaspParser(cmd_params, req_id, req_time)
@@ -743,7 +797,10 @@ if __name__ == "__main__":
     #####################
     # ЗАПУСК ВЕБ ВЕРСИИ #
     #####################
-    uvicorn.run("run_parser:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "run_parser:app", host="0.0.0.0",
+        port=int(getenv("VEGA_APP_PORT", "8000")), reload=True,
+    )
 
     #####################
     # ЗАПУСК ИЗ КОНСОЛИ #

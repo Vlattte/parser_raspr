@@ -14,7 +14,7 @@ from dotenv import load_dotenv
 
 from src.utils.str_utils import filepath_to_filename
 
-from src.structs import ReqStatus
+from src.structs import ReqStatus, RaspType
 from src.structs import Rasp18Data
 
 
@@ -336,7 +336,7 @@ class Database:
         """Проверяем, заполнены ли уже даты на этот период или нет"""
         table_name = "sc_rasp18_days"
         query = f"\
-        SELECT COUNT(id) FROM {table_name} \
+        SELECT COUNT(DISTINCT day) FROM {table_name} \
         WHERE semcode = {semcode} \
         AND date('{start_date}') <= day \
         AND date('{end_date}') >= day"
@@ -349,7 +349,7 @@ class Database:
             )
 
         # fill_rasp18_for_period пишет КАЖДЫЙ календарный день периода,
-        # поэтому период заполнен только если дней в БД не меньше ожидаемых
+        # повторные записи одного дня не заменяют отсутствующие даты
         expected_days_n = (
             datetime.strptime(end_date, "%Y-%m-%d")
             - datetime.strptime(start_date, "%Y-%m-%d")
@@ -360,11 +360,8 @@ class Database:
         """Таблица соответствия дня в неделе и даты"""
         table_name = "sc_rasp18_days"
 
-        day_id = self.get_id(table_name, {"day": day})
-
-        # если такой день уже есть, то добавлять его не нужно
-        params = {"semcode": semcode, "day": day, "weekday": weekday, "week": week}
-        day_id = self.get_id(table_name, params)
+        # Дата могла быть добавлена при загрузке другого периода того же семестра.
+        day_id = self.get_id(table_name, {"semcode": semcode, "day": day})
         if day_id is not None:
             return day_id
 
@@ -629,28 +626,24 @@ class Database:
     ########################
 
     def save_new_request(
-        self, filename: str, start_date: str, end_date: str, magic_start: str = None
+        self, filename: str, start_date: str, end_date: str, magic_start: str | None,
+        *, rasp_type: RaspType,
     ) -> tuple[int, float]:
         """Загрузка новой заявки в БД"""
         self.create_meta_tables()
 
-        table_name = "parser_meta.requests"
-
-        # безумный трюк, чтобы убрать дробные числа у секунд
-        # 2025-09-01 23:59:59.192837 --> 2025-09-01 23:59:59
-        req_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        req_time = datetime.fromisoformat(req_time)
-
-        if magic_start is None:
-            magic_start = start_date
-
-        query = f"\
-            INSERT INTO {table_name} \
-            (rasp_filename, start_date, end_date, magic_start, report_dttm) \
-            VALUES('{filename}', date('{start_date}'), \
-            date('{end_date}'), date('{magic_start}'), '{req_time.ctime()}') \
-            RETURNING req_id;"
-        req_id = self.send_request(query=query, is_return=True)
+        req_time = datetime.now().replace(microsecond=0)
+        query = """
+            INSERT INTO parser_meta.requests
+                (rasp_filename, start_date, end_date, magic_start, report_dttm, rasp_type)
+            VALUES (%s, %s, %s, %s, %s, %s)
+            RETURNING req_id
+        """
+        self.cur.execute(query, (
+            filename, start_date, end_date, magic_start or start_date, req_time, rasp_type.value
+        ))
+        req_id = self.cur.fetchone()[0]
+        self.conn.commit()
         return req_id, req_time.timestamp()
 
     def update_req(
@@ -692,8 +685,11 @@ class Database:
         # {req_id: {req_data}, ...}
         statuses = {stat[1]: dict(zip(keys, stat[2:])) for stat in statuses}
 
-        table_name = "parser_meta.requests"
-        query = f"SELECT * FROM {table_name};"
+        # До первой новой загрузки в существующей БД ещё может не быть rasp_type.
+        query = """
+            SELECT req_id, rasp_filename, report_dttm, to_jsonb(r)->>'rasp_type'
+            FROM parser_meta.requests AS r
+        """
         req_data = self.send_request(query, is_return=True)
 
         if not req_data:
@@ -705,10 +701,11 @@ class Database:
                 **{
                     "file_name": filepath_to_filename(file_nm),
                     "report_dttm": str(report_dttm),
+                    "rasp_type": rasp_type,
                     "is_latest": False,
                 },
             }
-            for req_id, file_nm, _, _, _, report_dttm in req_data
+            for req_id, file_nm, report_dttm, rasp_type in req_data
         }
 
         latest_req = max(
@@ -753,6 +750,16 @@ class Database:
     def create_meta_tables(self):
         """Создать мета таблицы"""
         if self.check_meta_exists():
+            has_type = self.send_request("""
+                SELECT EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'parser_meta' AND table_name = 'requests'
+                      AND column_name = 'rasp_type'
+                )
+            """, is_return=True)
+            if not has_type:
+                with open("sql_scripts/add_rasp_type.sql", encoding="utf-8") as migration:
+                    self.send_request(migration.read())
             return
 
         with open("sql_scripts/meta_tables.sql", "r", encoding="utf-8") as create_meta:
@@ -790,9 +797,10 @@ class Database:
         if not self.is_meta_good():
             return {"Warning": "No requests yet"}
 
-        table_name = "parser_meta.requests"
-        req_query = f"SELECT rasp_filename, start_date, end_date, magic_start FROM {table_name} \
-                    WHERE req_id = {req_id};"
+        req_query = f"""
+            SELECT rasp_filename, start_date, end_date, magic_start, to_jsonb(r)->>'rasp_type'
+            FROM parser_meta.requests AS r WHERE req_id = {req_id}
+        """
         data = self.send_request(req_query, is_return=True)
 
         if data is None:
@@ -800,27 +808,34 @@ class Database:
 
         return data[0]
 
-    def clear_req_data(self, req_id: int, semcode: int, version: str | None):
+    def clear_req_data(
+        self, req_id: int, *, semester_template: tuple[int, str] | None = None
+    ):
         """Очистить данные по заявке:
         - sc_rasp18 (+groups/preps/rooms) - по time_ver (времени регистрации заявки)
         - sc_rasp7 (+groups/preps/rooms) - по (semcode, version):
-          у таблицы нет time_ver, версия берется из заголовка файла заявки
+          только для подтверждённого семестрового расписания
         - мета таблицы (status, requests)
         """
         if not self.is_meta_good():
             return {"Warning": "No requests yet"}
 
-        self.update_req_status(req_id, ReqStatus.DELETING)
-
+        # Время регистрации округлено до секунды. При совпадении time_ver
+        # нельзя отличить занятия двух заявок даже при разных типах файлов.
         req_time_request = f"""
-        SELECT report_dttm FROM parser_meta.requests 
-        WHERE req_id = {req_id};
+            SELECT report_dttm FROM parser_meta.requests
+            WHERE report_dttm = (
+                SELECT report_dttm FROM parser_meta.requests WHERE req_id = {req_id}
+            );
         """
         req_time = self.send_request(req_time_request, is_return=True)
         if req_time is None:
             return {"WARNING": "No such request"}
+        if isinstance(req_time, list):
+            return {"WARNING": "Удаление отменено: несколько заявок с одной меткой времени"}
 
         req_time_ver = req_time.timestamp()
+        self.update_req_status(req_id, ReqStatus.DELETING)
 
         def delete_table_data(rasp_table: str, where_clause: str) -> list | None:
             """Удаляет записи по условию и возвращает id удаленных записей"""
@@ -832,7 +847,10 @@ class Database:
             ids = self.send_request(del_req, is_return=True)
             if ids is None:
                 return None
-            return list(map(lambda id_tuple: id_tuple[0], ids))
+            # send_request возвращает скаляр для единственной строки RETURNING id.
+            if isinstance(ids, int):
+                return [ids]
+            return [row[0] for row in ids]
 
         def del_req_by_ids(table_name: str, id_field: str, ids: list):
             return f"""
@@ -855,8 +873,8 @@ class Database:
 
         # данные заявки в sc_rasp7 определяются по (semcode, version)
         rasp7_deleted = 0
-        rasp7_note = None
-        if version is not None and str(version).isdigit():
+        if semester_template is not None:
+            semcode, version = semester_template
             rasp7_ids = delete_table_data(
                 "sc_rasp7", f"semcode = {semcode} AND version = {version}"
             )
@@ -871,8 +889,6 @@ class Database:
                     del_req_by_ids("sc_rasp7_preps", "rasp7_id", rasp7_ids)
                 )
             rasp7_deleted = len(rasp7_ids)
-        else:
-            rasp7_note = "sc_rasp7 не очищен: версия заявки неизвестна (файл не найден?)"
 
         del_meta_status = f"DELETE FROM parser_meta.status WHERE req_id = {req_id};"
         del_meta_requests = f"DELETE FROM parser_meta.requests WHERE req_id = {req_id};"
@@ -884,6 +900,6 @@ class Database:
             "Deleted from rasp18": 0 if rasp18_ids is None else len(rasp18_ids),
             "Deleted from rasp7": rasp7_deleted,
         }
-        if rasp7_note:
-            result["WARNING"] = rasp7_note
+        if semester_template is None:
+            result["note"] = "Недельный шаблон сохранён: сессия или неизвестный формат"
         return result

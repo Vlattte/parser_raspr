@@ -24,6 +24,7 @@ CREATE TABLE parser_meta.requests (
     end_date date,              -- последний день, записанный по данной версии расписания
     magic_start date,           -- первый день для магистров, записанный по данной версии расписания
     report_dttm TIMESTAMP,      -- время, когда оставили заявку
+    rasp_type text CHECK (rasp_type IN ('sem', 'exam')),
     CONSTRAINT unique_requests_req_id UNIQUE (req_id)
 );
 

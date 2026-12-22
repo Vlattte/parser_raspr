@@ -8,6 +8,17 @@ from src.structs import LessonParts
 from src.utils.utils import Patterns
 from src.utils.time_utils import get_stud_years
 
+
+def is_schedule_note(value: object) -> bool:
+    """Ссылка на другое расписание вместо экзамена, включая опечатку «по расписания»."""
+    if not isinstance(value, str):
+        return False
+    text = " ".join(value.casefold().split())
+    return bool(re.match(
+        r"^(?:(?:занятия )?по расписани[юя]|спец ?расписание)\b", text
+    ))
+
+
 def get_disc_name(lesson: str, lesson_parts: LessonParts) -> str:
     """Убрать лишнее из названия дисциплины и вернуть только само название"""
     disc_name = lesson
@@ -97,7 +108,7 @@ def get_worktype(disc_type: str) -> int:
 
 def filepath_to_filename(filename: str):
     """Преобразовать путь до файла в название"""
-    parts = filename.split("\\")
+    parts = filename.replace("\\", "/").split("/")
     return parts[-1]
 
 
