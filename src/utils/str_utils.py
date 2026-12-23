@@ -19,6 +19,20 @@ def is_schedule_note(value: object) -> bool:
     ))
 
 
+# Только отдельная пометка в конце ячейки. «КР» в «Рус. язык и КР» — часть названия.
+SESSION_SUFFIX = re.compile(
+    r"\s+(конс|экз(?:амен)?|зач(?:[её]т)?(?:-д)?|к/[рп])\.?\s*$", re.IGNORECASE
+)
+
+
+def split_session_suffix(lesson: str) -> tuple[str, str | None]:
+    """Название без пометки и тип занятия сессии из семестровой сетки."""
+    match = SESSION_SUFFIX.search(lesson)
+    if not match:
+        return lesson, None
+    return lesson[:match.start()], match[1].casefold().replace("ё", "е")
+
+
 def get_disc_name(lesson: str, lesson_parts: LessonParts) -> str:
     """Убрать лишнее из названия дисциплины и вернуть только само название"""
     disc_name = lesson
@@ -30,7 +44,7 @@ def get_disc_name(lesson: str, lesson_parts: LessonParts) -> str:
     # убираем недели
     disc_name = re.sub(Patterns.ONLY_STUD_WEEKS, r"", disc_name)
 
-    if lesson_parts.parity == 0 and len(lesson_parts.weeks_list) < 16:
+    if lesson_parts.parity == 0 and lesson_parts.weeks_list and len(lesson_parts.weeks_list) < 16:
         disc_name = disc_name.removeprefix(lesson_parts.weeks_text)
     elif lesson_parts.parity > 0:
         parity_list = ListData.PARITY.value
@@ -90,13 +104,13 @@ def get_worktype(disc_type: str) -> int:
         case "лб":
             worktype_id = 2
         # экзамены
-        case "конс.":
+        case "конс." | "конс":
             worktype_id = 10
-        case "экзамен":
+        case "экзамен" | "экз":
             worktype_id = 11
-        case "зачет":
+        case "зачет" | "зач":
             worktype_id = 12
-        case "зачет-д":
+        case "зачет-д" | "зач-д":
             worktype_id = 13
         # сдача работ
         case "к/р":

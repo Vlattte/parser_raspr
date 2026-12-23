@@ -97,10 +97,43 @@ class SessionCalendarTest(IsolatedAsyncioTestCase):
     @patch("run_parser.get_current_semcode", return_value=262700)
     @patch("run_parser.Database")
     async def test_default_calendar_uses_current_semester(self, database, current):
+        database.return_value.is_days_period_filled.return_value = True
         await api.set_semester_days("2024-09-01", "2024-12-31")
         database.return_value.is_days_period_filled.assert_called_once_with(
             262700, "2024-09-01", "2024-12-31"
         )
+
+
+class MasterStartTest(IsolatedAsyncioTestCase):
+    @patch("run_parser.Database")
+    async def test_master_start_is_normalized_and_saved(self, database):
+        database.return_value.is_days_period_filled.return_value = True
+        tasks = Mock()
+        with patch("run_parser.save_new_request", return_value=(1, 123)) as save, \
+             patch("src.parser.Database"), patch("src.parser.path.exists", return_value=True):
+            result = await api.parse_file("sem.xlsx", RaspType.SEMESTR, "2026-09-01",
+                                          "2026-12-31", "14.09.2026", tasks)
+        self.assertEqual(result.status_code, 200)
+        self.assertEqual(save.call_args.args[3], "2026-09-14")
+        parser = tasks.add_task.call_args.args[0].__self__
+        self.assertEqual(parser.magic_first_stud_date, date(2026, 9, 14))
+        self.assertEqual(parser.start_write_date, date(2026, 9, 1))
+
+    @patch("run_parser.Database")
+    async def test_invalid_master_start(self, database):
+        for start in ("2026-08-31", "2027-01-01", "31.09.2026"):
+            response = await api.parse_file("sem.xlsx", RaspType.SEMESTR, "2026-09-01",
+                                            "2026-12-31", start, Mock())
+            self.assertEqual(response.status_code, 400)
+        database.assert_not_called()
+
+    def test_skip_weekday_after_last_master_day(self):
+        parser = Mock(start_date="2026-09-01", start_write_date=date(2026, 9, 1),
+                      magic_first_stud_date=date(2026, 9, 14), end_write_date=date(2026, 9, 15))
+        VegaRaspParser.fill_group_day_db(parser, Mock(), "Иванов И.И.", 1, "СР", 1, "Б-209", 1, True)
+        parser.db.get_week.assert_not_called()
+        parser.set_rasp18_tables.assert_not_called()
+
 
 class CalendarCoverageTest(TestCase):
     def test_duplicates_do_not_replace_missing_day(self):

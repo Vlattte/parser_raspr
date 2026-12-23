@@ -3,7 +3,7 @@
 # std
 from os import path
 from os import getenv
-from sys import exc_info
+from traceback import print_exc
 
 import re
 
@@ -43,6 +43,7 @@ from src.structs import WeeksParts
 from src.structs import ReqStatus, RaspType
 
 WEEKS = 17
+SESSION_WORKTYPES = range(10, 16)
 AUTUMN_SUBSTR = "осен"
 SPRING_SUBSTR = "весен"
 WINTER_SUBSTR = "зимн"
@@ -246,14 +247,10 @@ class VegaRaspParser:
             fin_req_status = ReqStatus.ERROR
             print(f"DBException triggered: {db_error}")
 
-        except Exception as error:
+        except Exception:
             fin_req_status = ReqStatus.ERROR
+            print_exc()
             self.db.close_conn()
-            exc_type, _, tb = exc_info()
-            filename = tb.tb_frame.f_code.co_filename
-            line_number = tb.tb_lineno
-            print(f"Exception in file: {filename}, line: {line_number}.", end=" ")
-            print(f"Exception type: {exc_type.__name__}, message: {error}")
 
         finally:
             self.db.set_conn()
@@ -421,8 +418,8 @@ class VegaRaspParser:
             teacher = ws.cell(row, col + 1).value
             room = ws.cell(row, col + 2).value
 
-            # если пустая клетка, идем дальше
-            if lesson_cell is None:
+            # Ссылки на другое расписание не являются занятиями.
+            if lesson_cell is None or str_utils.is_schedule_note(lesson_cell):
                 row += 1
                 # если строка нечетная, то номер пары + 1
                 if row % 2 == 0:
@@ -467,7 +464,9 @@ class VegaRaspParser:
                     lesson_parts.timestart = t.timestart
                     lesson_parts.timeend = t.timeend
                     if t.weeks is not None:
-                        week_parts = self.get_weeks_parts(t.weeks, is_magic)
+                        week_parts = self.get_weeks_parts(
+                            t.weeks, is_magic, session=lesson_parts.worktype in SESSION_WORKTYPES
+                        )
 
                         lesson_parts.parity = week_parts.parity
                         lesson_parts.weeks_list = week_parts.weeks_list
@@ -623,20 +622,23 @@ class VegaRaspParser:
         # progress_bar.finish()
 
     def get_lesson_parts(self, lesson_cell: str, is_magic: bool) -> LessonParts:
-        """
-        Разделяет пару на название дисциплины и доп информацию:
-        подгруппа, недели, тип пары (лк, пр, лб)
-        """
+        """Разобрать обычное занятие или занятие сессии в семестровой сетке."""
         lesson_parts = LessonParts()
-
-        # получаем подгруппу
+        lesson_cell, session_type = str_utils.split_session_suffix(lesson_cell)
         lesson_parts.sub_group = self.get_subgroup(lesson_cell)
-
-        # получаем тип пары (лк, пр, лб)
-        lesson_type = table_utils.get_lesson_type(lesson_cell)
+        lesson_type = session_type or table_utils.get_lesson_type(lesson_cell)
         lesson_parts.worktype = str_utils.get_worktype(lesson_type)
-        # получаем данные по неделям
-        weeks_parts = self.get_weeks_parts(lesson_cell, is_magic)
+
+        # В ячейках вида «12:20 ВРПО зач» указано только начало.
+        if session_type and not time_utils.get_time_from_lesson(lesson_cell):
+            prefix = re.match(r"^\s*(\d{1,2}:\d{2})\s+", lesson_cell)
+            if prefix:
+                start = datetime.strptime(prefix[1], "%H:%M").time()
+                lesson_parts.timestart = start.strftime("%H:%M")
+                lesson_parts.timeend = time_utils.time_in_90_minutes(start).strftime("%H:%M")
+                lesson_cell = lesson_cell[prefix.end():]
+
+        weeks_parts = self.get_weeks_parts(lesson_cell, is_magic, session=session_type is not None)
         lesson_parts.parity = weeks_parts.parity
         lesson_parts.weeks_list = weeks_parts.weeks_list
         lesson_parts.weeks_text = weeks_parts.weeks_text
@@ -655,12 +657,19 @@ class VegaRaspParser:
         return 0
 
     # TODO упростить функцию
-    def get_weeks_parts(self, lesson: str, is_magic: bool) -> WeeksParts:
+    def get_weeks_parts(self, lesson: str, is_magic: bool, session: bool = False) -> WeeksParts:
         """Получить номера недель, когда будет пара"""
         last_week = WEEKS
         start_week = 1
 
-        if is_magic:
+        if session:
+            # Ограничения из самой ячейки учитываются внутри периода заявки.
+            # Без них проверять номера недель вообще не нужно.
+            if not (utils.get_week_parity(lesson) or re.search(utils.Patterns.ONLY_STUD_WEEKS, lesson)
+                    or re.search(utils.Patterns.EXCEPT_WEEKS, lesson)):
+                return WeeksParts()
+            last_week = self.db.get_week(self.end_write_date, self.semcode) + 1
+        elif is_magic:
             start_week = self.db.get_week(self.magic_first_stud_date, self.semcode)
             last_week = start_week + WEEKS
 
@@ -740,97 +749,43 @@ class VegaRaspParser:
             varmask="null",
         )
 
-        # таблица расписания
-        week_strs = ListData.WEEK_STRS.value
-        weekday_num = week_strs.index(weekday)
-        if disc_id is None:
-            print("FOUND")
-        rasp7_id = self.db.set_rasp7(
-            semcode=self.semcode,
-            version=self.version,
-            disc_id=disc_id,
-            weekday=weekday_num,
-            pair=order,
-            weeksarray=lesson_parts.weeks_list,
-            weekstext=lesson_parts.weeks_text,
-        )
+        weekday_num = ListData.WEEK_STRS.value.index(weekday)
+        prep_ids = [self.db.set_prep(fio=t) for t in table_utils.split_grouped_cells(teacher, "\n")]
+        session = lesson_parts.worktype in SESSION_WORKTYPES
+        # Как и при загрузке /exam, занятия сессии храним только по датам.
+        if not session:
+            rasp7_id = self.db.set_rasp7(
+                semcode=self.semcode, version=self.version, disc_id=disc_id,
+                weekday=weekday_num, pair=order, weeksarray=lesson_parts.weeks_list,
+                weekstext=lesson_parts.weeks_text,
+            )
+            self.db.set_rasp7_groups(
+                rasp7_id=rasp7_id, group_id=group_id, sub_group=lesson_parts.sub_group
+            )
+            for prep_id in prep_ids:
+                if prep_id is not None:
+                    self.db.set_rasp7_preps(rasp7_id=rasp7_id, prep_id=prep_id)
+            self.db.set_rasp7_rooms(rasp7_id=rasp7_id, room=room)
 
-        # таблица связи пары и группы
-        self.db.set_rasp7_groups(
-            rasp7_id=rasp7_id, group_id=group_id, sub_group=lesson_parts.sub_group
-        )
-
-        # распределение пар по преподавателям
-        disc_teachers = table_utils.split_grouped_cells(teacher, "\n")
-
-        # если преподавателей несколько, делаем несколько записей
-        prep_ids = []
-        for t in disc_teachers:
-            prep_id = self.db.set_prep(fio=t)
-            prep_ids.append(prep_id)
-
-            if prep_id is None:
-                continue
-            # таблица преподавателей
-            prep_id = self.db.set_prep(fio=t)
-            self.db.set_rasp7_preps(rasp7_id=rasp7_id, prep_id=prep_id)
-
-        # заполнение аудиторий
-        self.db.set_rasp7_rooms(rasp7_id=rasp7_id, room=room)
-
-        ############################
-        # заполнение таблиц rasp18 #
-        ############################
-
-        day_order = week_strs.index(weekday) - 1
-        first_study_day = datetime.strptime(self.start_date, "%Y-%m-%d").date()
-
-        # ищем откуда начать переписывать расписание
-        first_lesson_day = max(self.start_write_date, first_study_day)
-
-        # магистры могут начинать учиться чуть позже
+        start = max(self.start_write_date, datetime.fromisoformat(self.start_date).date())
         if is_magic:
-            first_lesson_day = max(first_lesson_day, self.magic_first_stud_date)
-
-        weekday_delta = abs(day_order - first_lesson_day.weekday())
-        # если первая пара текущего предмета будет только на следующей неделе
-        # (перезаписываем с четверга, а пара по понедельникам)
-        if first_lesson_day.weekday() > day_order:
-            first_lesson_day += timedelta(days=7 - weekday_delta)
-        else:
-            first_lesson_day += timedelta(days=weekday_delta)
-        if first_lesson_day > self.end_write_date:
+            start = max(start, self.magic_first_stud_date)
+        first = start + timedelta(days=(weekday_num - 1 - start.weekday()) % 7)
+        if first > self.end_write_date:
             return
-        start_week = self.db.get_week(first_lesson_day, self.semcode)
 
-        # начинаем с начала семестра, для удобства итерирования по списку недель для дисциплины
-        first_lesson_day -= timedelta(days=(start_week - 1) * 7)
-
-        params = {
-            "semcode": self.semcode,
-            "day": str(first_lesson_day),  # не влияет ни на что, перезапишется сразу
-            "weekday": weekday_num,
-            "week": start_week,
-        }
-        for week in lesson_parts.weeks_list:
-            if week < start_week:
+        # В семестровой сетке указан день недели. Для сессии берём все
+        # совпадения в выбранных датах, если сама ячейка не ограничивает недели.
+        unrestricted = session and lesson_parts.weeks_list is None
+        first_week = None if unrestricted else self.db.get_week(first, self.semcode)
+        for offset in range(0, (self.end_write_date - first).days + 1, 7):
+            if not unrestricted and first_week + offset // 7 not in lesson_parts.weeks_list:
                 continue
-            # считаем дату пары
-            cur_delta = (week - 1) * 7
-            cur_date = first_lesson_day + timedelta(days=cur_delta)
-            params["week"] = week
-            params["day"] = str(cur_date)
-
-            # если вне рабочего промежутка, не пишем больше
-            if cur_date > self.end_write_date:
-                break
-
-            # время пары
+            cur_date = first + timedelta(days=offset)
+            day_id = self.get_day_id({"semcode": self.semcode, "day": str(cur_date)})
             time_start, time_end = time_utils.make_lesson_duration(
                 order, lesson_parts.timestart, lesson_parts.timeend
             )
-            day_id = self.get_day_id(params)
-
             for prep_id in prep_ids:
                 rasp18_data = Rasp18Data(
                     semcode=self.semcode,

@@ -538,8 +538,11 @@ class Database:
                 where_statements += f"{key} = {val} AND "
 
         where_statements = where_statements[:-4]
+        # В старых календарях один день мог быть добавлен повторно для сессии.
+        # Номер недели и id дня должны относиться к одной и той же записи.
+        order = " ORDER BY id" if table_name == "sc_rasp18_days" else ""
         query = f"""\
-            SELECT id FROM {table_name} WHERE {where_statements} LIMIT 1;
+            SELECT id FROM {table_name} WHERE {where_statements}{order} LIMIT 1;
         """
         return query
 
@@ -600,7 +603,9 @@ class Database:
     def get_week(self, day: str, semcode: int) -> int:
         """Получить номер недели"""
         query = f"""
-        SELECT week FROM sc_rasp18_days WHERE day = date('{day}') AND semcode = {semcode};
+        SELECT week FROM sc_rasp18_days
+        WHERE day = date('{day}') AND semcode = {semcode}
+        ORDER BY id LIMIT 1;
         """
         week = self.send_request(query=query, is_return=True)
         if week is None:
