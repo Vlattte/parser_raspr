@@ -150,7 +150,7 @@ def parse_cmd_argument() -> CmdParams | None:
         + "\n_Даты писать в строковом виде в формате YYYY-MM-DD (год-месяц-день)_\n"
         + "\n_Все даты включительно [start_date, end_date]_\n"
         + "\n## Не обязательные параметры:\n"
-        + " - **magic_start_date** - первый день обучения магистров "
+        + " - **magic_start** - первый день обучения магистров "
         + "(если не задан расписание магистров начнется как у бакалавров)"
     ),
 )
@@ -236,6 +236,14 @@ async def parse_file(
     end_date = parse_date_to_needed_fmt(end_date)
     if not start_date or not end_date or start_date > end_date:
         return JSONResponse(content={"ERROR": "Некорректный период"}, status_code=400)
+
+    if rasp_type == RaspType.SEMESTR and magic_start_date is not None:
+        magic_start_date = parse_date_to_needed_fmt(magic_start_date)
+        if not magic_start_date or not start_date <= magic_start_date <= end_date:
+            return JSONResponse(
+                content={"ERROR": "Начало занятий у магистров должно попадать в выбранный период."},
+                status_code=400,
+            )
 
     semcode = (
         exam_period(datetime.fromisoformat(end_date), datetime.fromisoformat(start_date)).semcode

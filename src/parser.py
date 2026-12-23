@@ -799,6 +799,8 @@ class VegaRaspParser:
             first_lesson_day += timedelta(days=7 - weekday_delta)
         else:
             first_lesson_day += timedelta(days=weekday_delta)
+        if first_lesson_day > self.end_write_date:
+            return
         start_week = self.db.get_week(first_lesson_day, self.semcode)
 
         # начинаем с начала семестра, для удобства итерирования по списку недель для дисциплины
